@@ -46,6 +46,7 @@ _THINKING_BLOCK_TYPES: Final = frozenset({"thinking", "redacted_thinking"})
 _ATTACHMENT_BLOCK_TYPES: Final = frozenset({"image", "document"})
 _MAPPING: Final = TypeAdapter(Mapping[str, object])
 _MAPPING_LIST: Final = TypeAdapter(list[Mapping[str, object]])
+_BLOCKS: Final = TypeAdapter(list[object])
 
 
 def _normalize_call_type(call_type: CallTypes | str) -> str:
@@ -157,12 +158,46 @@ def _normalize_messages_for_compression(
     return normalized_messages, original_messages
 
 
-def _extract_last_user_message(messages: Sequence[Mapping[str, object]]) -> str:
-    """Return the text content of the last user message."""
-    for msg in reversed(messages):
-        if msg.get("role") == "user":
-            return _content_to_text(msg.get("content", ""))
-    return ""
+def _is_tool_result(block: object) -> bool:
+    try:
+        return _MAPPING.validate_python(block).get("type") == "tool_result"
+    except ValidationError:
+        return False
+
+
+def _user_written_text(message: Mapping[str, object]) -> str:
+    """The text of a user message without its tool results, which the Anthropic format also sends as user messages."""
+    content: Final = message.get("content", "")
+    try:
+        blocks: Final = _BLOCKS.validate_python(content)
+    except ValidationError:
+        return _content_to_text(content)
+    return _content_to_text([block for block in blocks if not _is_tool_result(block)])
+
+
+def _last_user_request_index(messages: Sequence[Mapping[str, object]]) -> int | None:
+    return next(
+        (
+            index
+            for index in range(len(messages) - 1, -1, -1)
+            if messages[index].get("role") == "user" and _user_written_text(messages[index]).strip()
+        ),
+        None,
+    )
+
+
+def _relevance_query(messages: Sequence[Mapping[str, object]]) -> str:
+    request: Final = _last_user_request_index(messages)
+    if request is not None:
+        return _user_written_text(messages[request])
+    return next(
+        (
+            _content_to_text(message.get("content", ""))
+            for message in reversed(messages)
+            if message.get("role") == "user"
+        ),
+        "",
+    )
 
 
 def _extract_tool_use_ids(content: object) -> list[str]:
@@ -284,10 +319,11 @@ def get_protected_indices(messages: Sequence[Mapping[str, object]]) -> tuple[int
     Return indices of messages that must never be compressed:
     - All system messages
     - The last user message
+    - The last message the user wrote, when tool results were sent as user messages after it
     - The last assistant message
     - Every message up to and including the last one carrying an Anthropic cache_control breakpoint
 
-    The last user message is what the model is being asked to act on right now,
+    What the user last wrote is what the model is being asked to act on right now,
     so compressing it replaces the live instruction with a marker. Compression
     guardrails share this policy; see the Headroom guardrail. A cache_control
     breakpoint pins the provider's prompt-cache prefix to the exact bytes of every
@@ -296,8 +332,12 @@ def get_protected_indices(messages: Sequence[Mapping[str, object]]) -> tuple[int
     """
     system_indices: Final = tuple(index for index, msg in enumerate(messages) if msg.get("role", "") == "system")
     last_user: Final = tuple(index for index, msg in enumerate(messages) if msg.get("role", "") == "user")[-1:]
+    request_index: Final = _last_user_request_index(messages)
+    request: Final = () if request_index is None else (request_index,)
     assistant_indices: Final = tuple(index for index, msg in enumerate(messages) if msg.get("role", "") == "assistant")
-    return tuple(dict.fromkeys(system_indices + last_user + assistant_indices[-1:] + _cached_prefix_indices(messages)))
+    return tuple(
+        dict.fromkeys(system_indices + request + last_user + assistant_indices[-1:] + _cached_prefix_indices(messages))
+    )
 
 
 def _replays_thinking(message: Mapping[str, object]) -> bool:
@@ -936,7 +976,7 @@ def compress(
         )
 
     # Extract query for relevance scoring
-    query: Final = _extract_last_user_message(normalized_messages)
+    query: Final = _relevance_query(original_messages)
 
     # Score each message
     bm25_scores: Final = bm25_score_messages(query, normalized_messages)

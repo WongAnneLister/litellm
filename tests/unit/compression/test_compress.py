@@ -703,6 +703,94 @@ def test_a_stubbed_tool_result_and_a_stubbed_message_naming_the_same_file_read_b
     )
 
 
+@pytest.mark.parametrize("tool_calls", [1, 3])
+def test_the_request_stays_protected_while_the_agent_works_through_tool_calls(tool_calls: int) -> None:
+    messages: Final = [
+        {"role": "user", "content": "hello"},
+        {"role": "assistant", "content": "hi"},
+        {"role": "user", "content": "live instruction"},
+        *(message for call in range(tool_calls) for message in _tool_exchange(f"toolu_{call}", "ls", "output")),
+    ]
+
+    protected: Final = frozenset(get_protected_indices(messages))
+
+    assert protected == {2, len(messages) - 2, len(messages) - 1}
+
+
+def test_text_sent_beside_a_tool_result_is_the_request_to_protect() -> None:
+    call, result = _tool_exchange("toolu_1", "ls", "output")
+    steering: Final = {
+        "role": "user",
+        "content": [*_TOOL_RESULT_BLOCKS.validate_python(result["content"]), {"type": "text", "text": "Now fix it."}],
+    }
+    messages: Final = [
+        {"role": "user", "content": "old question"},
+        call,
+        steering,
+        *_tool_exchange("toolu_2", "ls", "output"),
+    ]
+
+    assert frozenset(get_protected_indices(messages)) == {2, 3, 4}
+
+
+def _session_about_billing_and_kubernetes(request: str) -> tuple[Mapping[str, object], ...]:
+    return (
+        {"role": "user", "content": "billing invoice rounding rules\n" * 400},
+        {"role": "assistant", "content": "Noted."},
+        {"role": "user", "content": "kubernetes ingress certificate rules\n" * 400},
+        {"role": "assistant", "content": "Noted."},
+        {"role": "user", "content": request},
+    )
+
+
+@pytest.mark.parametrize(
+    "beside_the_result",
+    [
+        pytest.param((), id="tool_result_only"),
+        pytest.param(({"type": "text", "text": "Keep going on the billing invoice."},), id="tool_result_and_text"),
+        pytest.param(("Keep going on the billing invoice.",), id="tool_result_and_bare_string"),
+    ],
+)
+def test_a_tool_call_does_not_change_which_history_the_request_keeps(beside_the_result: tuple[object, ...]) -> None:
+    call, result = _tool_exchange("toolu_1", "ls", "kubernetes ingress certificate")
+    session: Final = _session_about_billing_and_kubernetes("Fix the billing invoice rounding defect.")
+    turn: Final = {**result, "content": [*_TOOL_RESULT_BLOCKS.validate_python(result["content"]), *beside_the_result]}
+
+    before: Final = _compress_anthropic(session, trigger=3000, target=2500)["messages"]
+    after: Final = _compress_anthropic((*session, call, turn), trigger=3000, target=2500)["messages"]
+
+    kept_whole: Final = [
+        tuple(sent == original for sent, original in zip(messages, session)) for messages in (before, after)
+    ]
+    assert kept_whole == [(True, True, False, True, True)] * 2
+
+
+def test_a_long_request_is_sent_whole_after_a_tool_call() -> None:
+    request: Final = "Fix the billing invoice rounding defect.\n" + "Never touch the production database.\n" * 200
+    session: Final = _session_about_billing_and_kubernetes(request)
+
+    result: Final = _compress_anthropic(
+        (*session, *_tool_exchange("toolu_1", "ls", "kubernetes ingress certificate")), trigger=3000, target=2500
+    )
+
+    assert result["cache"], "the session was not compressed"
+    assert result["messages"][4] == session[4]
+
+
+@pytest.mark.parametrize(("latest_result", "left_out"), [("billing invoice", 1), ("kubernetes ingress", 0)])
+def test_a_session_with_only_tool_results_is_ranked_by_the_latest_result(latest_result: str, left_out: int) -> None:
+    documents: Final = ("billing invoice rounding rules\n" * 400, "kubernetes ingress certificate rules\n" * 400)
+    messages: Final = [
+        *_tool_exchange("toolu_1", "read_file", documents[0]),
+        *_tool_exchange("toolu_2", "read_file", documents[1]),
+        *_tool_exchange("toolu_3", "ls", latest_result),
+    ]
+
+    result: Final = _compress_anthropic(messages, trigger=3000, target=2700)
+
+    assert list(result["cache"].values()) == [documents[left_out]]
+
+
 @pytest.mark.respx(assert_all_called=True)
 def test_embedding_scorer(respx_mock: respx.MockRouter) -> None:
     auth_context: Final = "Authentication code " * 2000
